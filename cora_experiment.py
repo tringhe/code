@@ -4,56 +4,87 @@ from torch.nn import Linear
 from torch_geometric.datasets import Planetoid
 from torch_geometric.utils import to_dense_adj
 import matplotlib.pyplot as plt
-import pandas as pd
 import seaborn as sns
 import os
 
-# Thiết lập cấu hình để biểu đồ hiển thị đẹp hơn
+# Cấu hình hiển thị
 sns.set_theme(style="whitegrid")
+torch.manual_seed(0) # Đặt seed để kết quả ổn định
 
 # ==========================================
-# 1. CHUẨN BỊ DỮ LIỆU (DATA PREPARATION)
+# 1. HÀM HỖ TRỢ (HELPER FUNCTIONS)
 # ==========================================
 def load_data():
     print("--- 1. Đang tải bộ dữ liệu Cora... ---")
-    # Tải bộ dữ liệu Cora về thư mục hiện tại
     dataset = Planetoid(root='.', name='Cora')
     data = dataset[0]
-    print(f"Số lượng nút (Nodes): {data.num_nodes}")
-    print(f"Số lượng cạnh (Edges): {data.num_edges}")
-    print(f"Số lượng đặc trưng (Features): {dataset.num_features}")
-    print(f"Số lượng lớp (Classes): {dataset.num_classes}")
+    print(f"Nodes: {data.num_nodes} | Edges: {data.num_edges}")
+    print(f"Features: {dataset.num_features} | Classes: {dataset.num_classes}")
     return dataset, data
 
+def accuracy(y_pred, y_true):
+    """Hàm tính độ chính xác"""
+    return torch.sum(y_pred == y_true) / len(y_true)
+
 # ==========================================
-# 2. ĐỊNH NGHĨA MÔ HÌNH (MODEL DEFINITION)
+# 2. ĐỊNH NGHĨA MÔ HÌNH (CÓ FIT & TEST BÊN TRONG)
 # ==========================================
 
-# --- Mô hình 1: MLP (Chỉ dùng đặc trưng nút) ---
+# --- MÔ HÌNH 1: MLP ---
 class MLP(torch.nn.Module):
     def __init__(self, dim_in, dim_h, dim_out):
         super().__init__()
         self.linear1 = Linear(dim_in, dim_h)
         self.linear2 = Linear(dim_h, dim_out)
 
-    def forward(self, x, adjacency=None): 
-        # MLP không sử dụng adjacency, tham số này chỉ để tương thích hàm train
+    def forward(self, x):
         x = self.linear1(x)
         x = torch.relu(x)
         x = self.linear2(x)
         return F.log_softmax(x, dim=1)
 
-# --- Mô hình 2: Vanilla GNN (Đặc trưng + Cấu trúc) ---
+    def fit(self, data, epochs=100, lr=0.01):
+        """Hàm huấn luyện nằm ngay trong Class"""
+        print(f"\n[MLP] Bắt đầu huấn luyện {epochs} epochs...")
+        criterion = torch.nn.CrossEntropyLoss()
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=5e-4)
+        
+        acc_history = [] # Lưu lịch sử để vẽ biểu đồ
+
+        self.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+            out = self(data.x)
+            loss = criterion(out[data.train_mask], data.y[data.train_mask])
+            loss.backward()
+            optimizer.step()
+
+            # Ghi lại kết quả test sau mỗi epoch để vẽ biểu đồ
+            acc = self.test(data)
+            acc_history.append(acc)
+            
+            if (epoch + 1) % 20 == 0:
+                print(f'Epoch {epoch+1:03d} | Loss: {loss:.4f} | Test Acc: {acc*100:.2f}%')
+        
+        return acc_history
+
+    @torch.no_grad()
+    def test(self, data):
+        """Hàm kiểm tra nằm ngay trong Class"""
+        self.eval()
+        out = self(data.x)
+        pred = out.argmax(dim=1)
+        acc = accuracy(pred[data.test_mask], data.y[data.test_mask])
+        return acc.item()
+
+# --- MÔ HÌNH 2: VANILLA GNN ---
 class VanillaGNNLayer(torch.nn.Module):
     def __init__(self, dim_in, dim_out):
         super().__init__()
         self.linear = Linear(dim_in, dim_out, bias=False)
 
     def forward(self, x, adjacency):
-        # Bước 1: Biến đổi đặc trưng tuyến tính (Feature Transformation)
         x = self.linear(x)
-        # Bước 2: Tổng hợp hàng xóm (Neighborhood Aggregation)
-        # Nhân ma trận kề (adjacency) với ma trận đặc trưng (x)
         x = torch.sparse.mm(adjacency, x)
         return x
 
@@ -69,67 +100,63 @@ class VanillaGNN(torch.nn.Module):
         h = self.gnn2(h, adjacency)
         return F.log_softmax(h, dim=1)
 
-# ==========================================
-# 3. HUẤN LUYỆN VÀ ĐÁNH GIÁ (TRAINING & EVAL)
-# ==========================================
-def train_and_test(model, data, adjacency, model_name, epochs=100, lr=0.01):
-    print(f"\n--- Đang huấn luyện mô hình: {model_name} ---")
-    criterion = torch.nn.CrossEntropyLoss()
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=5e-4)
-    
-    test_accuracies = []
-
-    for epoch in range(epochs):
-        # --- Training ---
-        model.train()
-        optimizer.zero_grad()
-        out = model(data.x, adjacency)
-        loss = criterion(out[data.train_mask], data.y[data.train_mask])
-        loss.backward()
-        optimizer.step()
-
-        # --- Evaluation ---
-        model.eval()
-        with torch.no_grad():
-            out = model(data.x, adjacency)
-            pred = out.argmax(dim=1)
-            
-            # Tính độ chính xác trên tập Test
-            test_correct = pred[data.test_mask] == data.y[data.test_mask]
-            test_acc = int(test_correct.sum()) / int(data.test_mask.sum())
-            test_accuracies.append(test_acc)
+    def fit(self, data, adjacency, epochs=100, lr=0.01):
+        """Hàm huấn luyện nhận thêm ma trận kề"""
+        print(f"\n[Vanilla GNN] Bắt đầu huấn luyện {epochs} epochs...")
+        criterion = torch.nn.CrossEntropyLoss()
+        optimizer = torch.optim.Adam(self.parameters(), lr=lr, weight_decay=5e-4)
         
-        if (epoch + 1) % 10 == 0:
-            print(f"Epoch {epoch+1:03d}: Test Acc = {test_acc:.4f}")
+        acc_history = []
+
+        self.train()
+        for epoch in range(epochs):
+            optimizer.zero_grad()
+            out = self(data.x, adjacency)
+            loss = criterion(out[data.train_mask], data.y[data.train_mask])
+            loss.backward()
+            optimizer.step()
+
+            acc = self.test(data, adjacency)
+            acc_history.append(acc)
+
+            if (epoch + 1) % 20 == 0:
+                print(f'Epoch {epoch+1:03d} | Loss: {loss:.4f} | Test Acc: {acc*100:.2f}%')
         
-    return test_accuracies, test_acc
+        return acc_history
+
+    @torch.no_grad()
+    def test(self, data, adjacency):
+        self.eval()
+        out = self(data.x, adjacency)
+        pred = out.argmax(dim=1)
+        acc = accuracy(pred[data.test_mask], data.y[data.test_mask])
+        return acc.item()
 
 # ==========================================
-# 4. CHƯƠNG TRÌNH CHÍNH (MAIN)
+# 3. CHƯƠNG TRÌNH CHÍNH (MAIN)
 # ==========================================
 if __name__ == "__main__":
     # 1. Load Data
     dataset, data = load_data()
     
-    # 2. Preprocessing (Tạo ma trận kề và thêm Self-loops)
+    # 2. Xử lý ma trận kề cho GNN
     print("\n--- 2. Tiền xử lý dữ liệu ---")
-    print("Đang chuyển đổi danh sách cạnh sang ma trận kề...")
     adjacency = to_dense_adj(data.edge_index)[0]
-    
-    print("Đang thêm vòng tự khép (Self-loops)...")
-    adjacency += torch.eye(len(adjacency)) # A_tilde = A + I
-    
-    # Chuyển sang dạng ma trận thưa (sparse) để tiết kiệm bộ nhớ và tăng tốc tính toán
-    adjacency = adjacency.to_sparse() 
+    adjacency += torch.eye(len(adjacency)) # Thêm self-loops
+    sparse_adj = adjacency.to_sparse()
 
-    # 3. Chạy mô hình MLP
-    mlp_model = MLP(dataset.num_features, 16, dataset.num_classes)
-    mlp_test_acc_hist, mlp_final_acc = train_and_test(mlp_model, data, adjacency, "MLP")
-    
-    # 4. Chạy mô hình Vanilla GNN
-    gnn_model = VanillaGNN(dataset.num_features, 16, dataset.num_classes)
-    gnn_test_acc_hist, gnn_final_acc = train_and_test(gnn_model, data, adjacency, "Vanilla GNN")
+    # 3. Chạy MLP
+    # Cách gọi mới: model.fit() thay vì train_and_test()
+    mlp = MLP(dataset.num_features, 16, dataset.num_classes)
+    mlp_hist = mlp.fit(data, epochs=100)
+    mlp_final_acc = mlp.test(data)
 
+    # 4. Chạy Vanilla GNN
+    gnn = VanillaGNN(dataset.num_features, 16, dataset.num_classes)
+    gnn_hist = gnn.fit(data, sparse_adj, epochs=100)
+    gnn_final_acc = gnn.test(data, sparse_adj)
+
+    # 5. Kết quả
     print("\n" + "="*30)
     print("KẾT QUẢ CUỐI CÙNG (TEST SET)")
     print("="*30)
@@ -137,44 +164,37 @@ if __name__ == "__main__":
     print(f"Vanilla GNN Accuracy: {gnn_final_acc*100:.2f}%")
     print("="*30)
 
-    # 5. Trực quan hóa kết quả (Vẽ biểu đồ)
+    # 6. Vẽ biểu đồ (Giữ nguyên logic của bạn)
     print("\n--- 5. Đang vẽ biểu đồ so sánh... ---")
-    epochs = range(1, 101)
+    epochs_range = range(1, 101)
     
     plt.figure(figsize=(14, 6))
     
-    # Biểu đồ 1: Quá trình huấn luyện (Test Accuracy qua các epochs)
+    # Biểu đồ đường
     plt.subplot(1, 2, 1)
-    plt.plot(epochs, mlp_test_acc_hist, label='MLP (Chỉ đặc trưng)', linestyle='--', color='orange')
-    plt.plot(epochs, gnn_test_acc_hist, label='Vanilla GNN (Đặc trưng + Cấu trúc)', linewidth=2, color='blue')
+    plt.plot(epochs_range, mlp_hist, label='MLP', linestyle='--', color='orange')
+    plt.plot(epochs_range, gnn_hist, label='Vanilla GNN', linewidth=2, color='blue')
     plt.xlabel('Epochs')
-    plt.ylabel('Độ chính xác (Accuracy)')
-    plt.title('Diễn biến độ chính xác trên tập Test')
+    plt.ylabel('Test Accuracy')
+    plt.title('Quá trình học trên tập Test')
     plt.legend()
     
-    # Biểu đồ 2: So sánh kết quả cuối cùng (Bar Chart)
+    # Biểu đồ cột
     plt.subplot(1, 2, 2)
     models = ['MLP', 'Vanilla GNN']
-    accuracies = [mlp_final_acc * 100, gnn_final_acc * 100]
-    bars = plt.bar(models, accuracies, color=['orange', 'blue'], alpha=0.7)
+    accs = [mlp_final_acc * 100, gnn_final_acc * 100]
+    bars = plt.bar(models, accs, color=['orange', 'blue'], alpha=0.7)
     plt.ylabel('Độ chính xác (%)')
-    plt.title('So sánh hiệu suất cuối cùng')
+    plt.title('So sánh kết quả cuối cùng')
     plt.ylim(0, 100)
     
-    # Hiển thị số trên cột
     for bar in bars:
-        yval = bar.get_height()
-        plt.text(bar.get_x() + bar.get_width()/2, yval + 1, f'{yval:.2f}%', ha='center', va='bottom', fontweight='bold')
+        h = bar.get_height()
+        plt.text(bar.get_x() + bar.get_width()/2, h + 1, f'{h:.2f}%', ha='center', fontweight='bold')
 
     plt.tight_layout()
+    plt.savefig('so_sanh_ket_qua_cora.png')
+    print("Đã lưu biểu đồ vào file 'so_sanh_ket_qua_cora.png'")
     
-    # Lưu ảnh
-    img_name = 'so_sanh_ket_qua_cora.png'
-    plt.savefig(img_name)
-    print(f"Đã lưu biểu đồ vào file '{img_name}'")
-    
-    # Hiển thị (nếu chạy trên môi trường có màn hình)
-    try:
-        plt.show()
-    except:
-        pass
+    try: plt.show()
+    except: pass
